@@ -292,6 +292,18 @@ local Fly = {
     Keybind          = "None",
     KeySelect        = nil,
     MaxSpeedInput    = nil,
+    Yaw              = 0,
+    Pitch            = 0,
+    CameraConnection = nil,
+    LookConnections  = {},
+    PreviousCameraType = nil,
+    PreviousMouseBehavior = nil,
+    Trailer = nil,
+    TrailerOffset = nil,
+    Frozen = false,
+    FreezeParts = {},
+    FreezeUntil = 0,
+    FreezeConnection = nil,
 }
 
 -- Roblox only exposes the function keys the engine knows; every one that exists up to F18 is
@@ -5558,6 +5570,115 @@ local function FlyInputEnded(input)
     end
 end
 
+function Fly.Rotation()
+    return CFrame.Angles(0, math.rad(Fly.Yaw), 0) * CFrame.Angles(math.rad(Fly.Pitch), 0, 0)
+end
+
+function Fly.ApplyCamera()
+    if not Fly.Active then
+        return
+    end
+    local seat = Fly.Seat
+    local camera = Workspace.CurrentCamera
+    if seat == nil or seat.Parent == nil or camera == nil then
+        return
+    end
+    camera.CameraType = Enum.CameraType.Scriptable
+    camera.CFrame = CFrame.new(seat.Position + Vector3.new(0, 5, 0)) * Fly.Rotation()
+end
+
+function Fly.FindTrailer()
+    local trailers = Workspace:FindFirstChild("_SessionTrailers")
+    local trailer = trailers and trailers:FindFirstChild(Player.Name)
+    Fly.Trailer = trailer
+    Fly.TrailerOffset = nil
+    if trailer ~= nil and Fly.Seat ~= nil then
+        local ok, offset = pcall(function()
+            return Fly.Seat.CFrame:ToObjectSpace(trailer:GetPivot())
+        end)
+        if ok then
+            Fly.TrailerOffset = offset
+        end
+    end
+end
+
+function Fly.ApplyTrailer()
+    local trailer = Fly.Trailer
+    local offset = Fly.TrailerOffset
+    local seat = Fly.Seat
+    if trailer == nil or trailer.Parent == nil or offset == nil or seat == nil or seat.Parent == nil then
+        return
+    end
+    -- Keep the trailer's captured hitch offset, but force its rotation to the car's rotation so
+    -- both bodies carry the same exact 90-degree sideways yaw.
+    local target = seat.CFrame * offset
+    pcall(function()
+        trailer:PivotTo(CFrame.new(target.Position) * seat.CFrame.Rotation)
+    end)
+end
+
+function Fly.BeginFreeze()
+    local car = Fly.Car
+    if car == nil then
+        return
+    end
+    local parts = {}
+    for _, part in ipairs(car:GetDescendants()) do
+        if part:IsA("BasePart") then
+            parts[#parts + 1] = { part = part, cframe = part.CFrame }
+        end
+    end
+    local trailer = Fly.Trailer
+    if trailer ~= nil then
+        for _, part in ipairs(trailer:GetDescendants()) do
+            if part:IsA("BasePart") then
+                parts[#parts + 1] = { part = part, cframe = part.CFrame }
+            end
+        end
+    end
+    Fly.FreezeParts = parts
+    Fly.Frozen = true
+    Fly.FreezeUntil = os.clock() + 1.5
+    if Fly.Seat ~= nil then
+        pcall(function()
+            Fly.Seat.AssemblyLinearVelocity = Vector3.zero
+            Fly.Seat.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+    Fly.FreezeConnection = GreenvilleFrameInterval("VehicleProperties.FlyFreeze", function()
+        Fly.HoldFreeze()
+    end)
+    Fly.HoldFreeze()
+end
+
+function Fly.HoldFreeze()
+    if not Fly.Frozen then
+        return
+    end
+    for _, entry in ipairs(Fly.FreezeParts) do
+        if entry.part.Parent ~= nil then
+            entry.part.CFrame = entry.cframe
+        end
+    end
+    if os.clock() >= Fly.FreezeUntil then
+        Fly.EndFreeze()
+    end
+end
+
+function Fly.EndFreeze()
+    if not Fly.Frozen then
+        return
+    end
+    Fly.Frozen = false
+    Fly.FreezeParts = {}
+    if Fly.FreezeConnection ~= nil then
+        pcall(function()
+            Fly.FreezeConnection:Disconnect()
+        end)
+        Fly.FreezeConnection = nil
+    end
+end
+
 local function SetFlyMode(mode)
     if mode ~= "CFrame" and mode ~= "Velocity" then
         return
@@ -5594,12 +5715,57 @@ local function SetFly(enabled)
         Fly.Car = car
         Fly.Seat = seat
         Fly.OriginalAnchored = seat.Anchored
+        Fly.FindTrailer()
+        local camera = Workspace.CurrentCamera
+        Fly.PreviousCameraType = camera and camera.CameraType or nil
+        Fly.PreviousMouseBehavior = UserInputService.MouseBehavior
+        Fly.Yaw = 0
+        Fly.Pitch = 0
+        if camera ~= nil then
+            local look = camera.CFrame.LookVector
+            Fly.Yaw = math.deg(math.atan2(-look.X, -look.Z))
+            Fly.Pitch = math.clamp(math.deg(math.asin(math.clamp(look.Y, -1, 1))), -85, 85)
+            camera.CameraType = Enum.CameraType.Scriptable
+        end
+        Fly.LookConnections = {}
+        table.insert(Fly.LookConnections, UserInputService.InputBegan:Connect(function(input, processed)
+            if processed then
+                return
+            end
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.MouseButton2
+            then
+                UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+            end
+        end))
+        table.insert(Fly.LookConnections, UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.MouseButton2
+            then
+                UserInputService.MouseBehavior = Fly.PreviousMouseBehavior or Enum.MouseBehavior.Default
+            end
+        end))
+        table.insert(Fly.LookConnections, UserInputService.InputChanged:Connect(function(input)
+            if input.UserInputType ~= Enum.UserInputType.MouseMovement then
+                return
+            end
+            if not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+                and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+            then
+                return
+            end
+            Fly.Yaw = Fly.Yaw - input.Delta.X * 0.35
+            Fly.Pitch = math.clamp(Fly.Pitch - input.Delta.Y * 0.35, -85, 85)
+        end))
+        Fly.CameraConnection = RunService.RenderStepped:Connect(Fly.ApplyCamera)
+        Fly.ApplyCamera()
         Fly.Keys = { W = false, A = false, S = false, D = false }
         seat.Anchored = Fly.Mode == "CFrame"
         pcall(function()
             seat.AssemblyLinearVelocity = Vector3.zero
             seat.AssemblyAngularVelocity = Vector3.zero
         end)
+        Fly.BeginFreeze()
         Fly.Connection = GreenvilleZeroDelayInterval("VehicleProperties.Fly", function(deltaTime)
             StepFly(deltaTime)
         end)
@@ -5613,6 +5779,26 @@ local function SetFly(enabled)
     end
 
     Fly.Active = false
+    Fly.EndFreeze()
+    if Fly.CameraConnection ~= nil then
+        pcall(function()
+            Fly.CameraConnection:Disconnect()
+        end)
+        Fly.CameraConnection = nil
+    end
+    for _, connection in ipairs(Fly.LookConnections) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
+    Fly.LookConnections = {}
+    UserInputService.MouseBehavior = Fly.PreviousMouseBehavior or Enum.MouseBehavior.Default
+    local camera = Workspace.CurrentCamera
+    if camera ~= nil then
+        camera.CameraType = Fly.PreviousCameraType or Enum.CameraType.Custom
+    end
+    Fly.PreviousCameraType = nil
+    Fly.PreviousMouseBehavior = nil
     if Fly.Connection ~= nil then
         pcall(function()
             Fly.Connection:Disconnect()
@@ -5636,6 +5822,8 @@ local function SetFly(enabled)
     end
     Fly.Seat = nil
     Fly.Car = nil
+    Fly.Trailer = nil
+    Fly.TrailerOffset = nil
     if Fly.Switch ~= nil then
         Fly.Switch.Set(false)
     end
@@ -5659,13 +5847,20 @@ StepFly = function(deltaTime)
         SetFly(false)
         return
     end
+    if Fly.Frozen then
+        return
+    end
     local camera = Workspace.CurrentCamera
     if camera == nil then
         return
     end
 
-    local look = camera.CFrame.LookVector
-    local right = camera.CFrame.RightVector
+    local rotation = Fly.Rotation()
+    -- The preview presents the car broadside. Fly keeps the same 90-degree yaw offset so the
+    -- vehicle travels sideways and its length is presented across the flight direction.
+    local vehicleRotation = rotation * CFrame.Angles(0, math.rad(90), 0)
+    local look = rotation.LookVector
+    local right = rotation.RightVector
     local direction = Vector3.zero
     if Fly.Keys.W then
         direction = direction + look
@@ -5691,20 +5886,31 @@ StepFly = function(deltaTime)
         end
         local current = seat.CFrame
         local targetPosition = current.Position + direction * maxSpeed * deltaTime
-        local targetCFrame = CFrame.new(targetPosition) * camera.CFrame.Rotation
+        local targetCFrame = CFrame.new(targetPosition) * vehicleRotation
         seat.CFrame = current:Lerp(targetCFrame, alpha)
+        Fly.ApplyTrailer()
         return
     end
 
     if seat.Anchored then
         seat.Anchored = false
     end
+    local holdAltitude = not Fly.Keys.W and not Fly.Keys.S
     local velocity = seat.AssemblyLinearVelocity
     local targetVelocity = direction * maxSpeed
-    seat.AssemblyLinearVelocity = Fly.Lerp and velocity:Lerp(targetVelocity, alpha) or targetVelocity
+    if holdAltitude then
+        targetVelocity = Vector3.new(targetVelocity.X, 0, targetVelocity.Z)
+    end
+    seat.CFrame = CFrame.new(seat.Position) * vehicleRotation
+    local newVelocity = Fly.Lerp and velocity:Lerp(targetVelocity, alpha) or targetVelocity
+    if holdAltitude then
+        newVelocity = Vector3.new(newVelocity.X, 0, newVelocity.Z)
+    end
+    seat.AssemblyLinearVelocity = newVelocity
     pcall(function()
         seat.AssemblyAngularVelocity = Vector3.zero
     end)
+    Fly.ApplyTrailer()
 end
 
 local function KeybindMatches(bind, input)

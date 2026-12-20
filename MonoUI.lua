@@ -4291,7 +4291,7 @@ end
 function MonoUI:CreatePlayerInfo(settings)
     settings = settings or {}
     local width      = settings.Width or 660
-    local height     = settings.Height or 420
+    local height     = settings.Height or 474
     local muted      = settings.Muted or Theme.Muted
     local info = {
         Gui = nil,
@@ -4507,13 +4507,13 @@ function MonoUI:CreatePlayerInfo(settings)
         info.InfoText = Label(frame, "Info", "", 10, Theme.Text, UDim2.fromOffset(442, 40), UDim2.fromOffset(206, 300), 12)
 
         info.RelationButtons = {
-            Friend = Button(frame, "Friend", settings.RelationLabels and settings.RelationLabels.Friend or "", UDim2.fromOffset(12, 366), UDim2.fromOffset(100, 24), function()
+            Friend = Button(frame, "Friend", settings.RelationLabels and settings.RelationLabels.Friend or "", UDim2.fromOffset(12, 420), UDim2.fromOffset(100, 24), function()
                 if info.Target and settings.OnRelation then
                     settings.OnRelation(info.Target, "Friend")
                     info:Update()
                 end
             end),
-            Enemy = Button(frame, "Enemy", settings.RelationLabels and settings.RelationLabels.Enemy or "", UDim2.fromOffset(120, 366), UDim2.fromOffset(100, 24), function()
+            Enemy = Button(frame, "Enemy", settings.RelationLabels and settings.RelationLabels.Enemy or "", UDim2.fromOffset(120, 420), UDim2.fromOffset(100, 24), function()
                 if info.Target and settings.OnRelation then
                     settings.OnRelation(info.Target, "Enemy")
                     info:Update()
