@@ -113,7 +113,7 @@ end
 -- Example usage
 --game:GetService("Players").LocalPlayer:Kick("Dumping")
 --game:GetService("GuiService"):ClearError()
-SleepyDumper:ChangeName("GakuGOON")
+SleepyDumper:ChangeName("GOONVille")
 SleepyDumper:DumpInstance(game:GetService("Workspace"))
 SleepyDumper:DumpInstance(game:GetService("ReplicatedStorage"))
 SleepyDumper:DumpInstance(game:GetService("ReplicatedFirst"))

@@ -3706,6 +3706,7 @@ function MonoUI:CreateContextMenu(settings)
             cursorY += previewHeight + previewGap
         end
 
+        menu.Rows = {}
         for _, entry in ipairs(entries) do
             local row = Element {
                 ClassName       = "TextButton",
@@ -3729,17 +3730,32 @@ function MonoUI:CreateContextMenu(settings)
                 Size2    = UDim2.new(1, -8, 1, 0),
                 ZIndex   = 52,
             })
-            if entry.Danger then
-                label.TextColor3 = dangerColor
+            local function ApplyEntry(current)
+                local disabled = current.Disabled == true
+                label.Text = current.Label or ""
+                label.TextColor3 = disabled and mutedColor or (current.Danger and dangerColor or Theme.Text)
+                label.TextTransparency = disabled and 0.45 or 0
+                row.BackgroundTransparency = disabled and 0.55 or 1
+                row:SetAttribute("Disabled", disabled)
             end
+            ApplyEntry(entry)
 
             row.MouseEnter:Connect(function()
-                row.BackgroundTransparency = 0.82
+                if not row:GetAttribute("Disabled") then
+                    row.BackgroundTransparency = 0.82
+                end
             end)
             row.MouseLeave:Connect(function()
-                row.BackgroundTransparency = 1
+                if row:GetAttribute("Disabled") then
+                    row.BackgroundTransparency = 0.55
+                else
+                    row.BackgroundTransparency = 1
+                end
             end)
             row.MouseButton1Click:Connect(function()
+                if row:GetAttribute("Disabled") then
+                    return
+                end
                 local callback = entry.Callback
                 menu:Close()
                 if callback then
@@ -3747,6 +3763,7 @@ function MonoUI:CreateContextMenu(settings)
                 end
             end)
 
+            menu.Rows[#menu.Rows + 1] = { Row = row, Label = label, Entry = entry, Apply = ApplyEntry }
             cursorY += rowHeight
         end
 
@@ -3757,6 +3774,38 @@ function MonoUI:CreateContextMenu(settings)
             Min = Vector2.new(absolute.X, absolute.Y),
             Max = Vector2.new(absolute.X + width, absolute.Y + height),
         }
+    end
+
+    function menu:SetEntries(entries)
+        if not menu.Open or not menu.Rows then
+            return false
+        end
+        entries = entries or {}
+        if #entries ~= #menu.Rows then
+            return false
+        end
+        for index, rowInfo in ipairs(menu.Rows) do
+            rowInfo.Entry = entries[index]
+            rowInfo.Apply(entries[index])
+        end
+        return true
+    end
+
+    function menu:SetRefresher(callback)
+        menu.Refresher = callback
+    end
+
+    function menu:Refresh()
+        if not menu.Open then
+            return false
+        end
+        if menu.Refresher then
+            local entries = menu.Refresher()
+            if type(entries) == "table" then
+                return menu:SetEntries(entries)
+            end
+        end
+        return false
     end
 
     function menu:GetBounds()
@@ -4363,10 +4412,27 @@ function MonoUI:CreatePlayerInfo(settings)
             Stroke = "Line",
             Glass = true,
         })
+        button:SetAttribute("Disabled", false)
+        button:SetAttribute("BaseText", text)
         if callback then
-            button.MouseButton1Click:Connect(callback)
+            button.MouseButton1Click:Connect(function()
+                if button:GetAttribute("Disabled") then
+                    return
+                end
+                callback()
+            end)
         end
         return button
+    end
+
+    local function ApplyActionState(button, action)
+        local disabled = action and action.Disabled == true
+        local baseText = string.upper(button:GetAttribute("BaseText") or button.Text or "")
+        button:SetAttribute("Disabled", disabled)
+        button.Text = disabled and (baseText .. " (OFF)") or baseText
+        button.TextColor3 = disabled and muted or (action and action.Danger and settings.DangerColor or Theme.Text)
+        button.TextTransparency = disabled and 0.45 or 0
+        button.BackgroundTransparency = disabled and 0.78 or Theme.RowAlpha
     end
 
     local function ClearViewport(viewport)
@@ -4433,6 +4499,8 @@ function MonoUI:CreatePlayerInfo(settings)
                 UDim2.fromOffset(cellWidth, 21),
                 action.Callback
             )
+            ApplyActionState(button, action)
+            button:SetAttribute("ActionKey", tostring(action.Text or action.Label or "") .. (action.Danger and "!" or ""))
 
             table.insert(info.ActionButtons, button)
         end
@@ -4441,7 +4509,9 @@ function MonoUI:CreatePlayerInfo(settings)
     local function ActionSignature(actions)
         local parts = {}
         for _, action in ipairs(actions or {}) do
-            parts[#parts + 1] = tostring(action.Text or action.Label or "") .. (action.Danger and "!" or "")
+            parts[#parts + 1] = tostring(action.Text or action.Label or "")
+                .. (action.Danger and "!" or "")
+                .. (action.Disabled and "x" or "")
         end
         return table.concat(parts, "|")
     end
@@ -4764,10 +4834,26 @@ function MonoUI:CreatePlayerInfo(settings)
                     self.Frame, "VehicleAction" .. index, action.Text or "ACTION",
                     UDim2.fromOffset(212 + column * 115, 196 + row * 25), UDim2.fromOffset(109, 22), action.Callback
                 )
+                ApplyActionState(button, action)
+                button:SetAttribute("ActionKey", tostring(action.Text or "") .. (action.Disabled and "x" or ""))
                 table.insert(vehicleButtons, button)
             end
             for _, old in ipairs(self.VehicleActionButtons or {}) do old:Destroy() end
             self.VehicleActionButtons = vehicleButtons
+        end
+
+        for index, action in ipairs(profile.PlayerActions or {}) do
+            local button = self.ActionButtons[index]
+            local key = tostring(action.Text or action.Label or "") .. (action.Danger and "!" or "")
+            if button and button:GetAttribute("ActionKey") == key then
+                ApplyActionState(button, action)
+            end
+        end
+        for index, action in ipairs(profile.VehicleActions or {}) do
+            local button = self.VehicleActionButtons[index]
+            if button then
+                ApplyActionState(button, action)
+            end
         end
 
         local previewKey = tostring(self.Target) .. ":" .. tostring(profile.PreviewKey or "")

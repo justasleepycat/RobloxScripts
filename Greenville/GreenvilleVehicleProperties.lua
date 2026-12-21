@@ -202,6 +202,7 @@ local State = {
     presetDeleteId     = nil,
     presetRenderPending = false,
     autoLoadedCar      = nil,
+    bindPending        = false,
     structureKey       = "",
     structurePending   = false,
     checkboxRefreshers = {},
@@ -523,6 +524,132 @@ local function LogError(message)
     if PRINT_LOGS then
         print(string.format("[!] [%s] %s", Scope, message))
     end
+end
+
+-- The game stores owned vehicles as Workspace._SessionVehicles/<Owner>/<Model> and trailers as
+-- Workspace._SessionTrailers/<Owner>/<Model>; older builds exposed Workspace.SessionVehicles
+-- with <Owner>-Car models directly under it. Both layouts are resolved through these helpers.
+local function FindSessionRoot(name, fallbackName)
+    return Workspace:FindFirstChild(name) or Workspace:FindFirstChild(fallbackName)
+end
+
+local function FindVehicleRoot()
+    return FindSessionRoot("_SessionVehicles", "SessionVehicles")
+end
+
+local function FindTrailerRoot()
+    return FindSessionRoot("_SessionTrailers", "SessionTrailers")
+end
+
+local function FindOwnerFolder(root, ownerName)
+    if root == nil then
+        return nil
+    end
+    local exact = root:FindFirstChild(ownerName)
+    if exact ~= nil and exact:IsA("Folder") then
+        return exact
+    end
+    local lower = string.lower(ownerName)
+    for _, child in ipairs(root:GetChildren()) do
+        if child:IsA("Folder") and string.lower(child.Name) == lower then
+            return child
+        end
+    end
+    return nil
+end
+
+local function VehicleModelOwner(model, root)
+    if model == nil or not model:IsA("Model") or root == nil then
+        return nil
+    end
+    local parent = model.Parent
+    if parent == root then
+        return model.Name:match("^(.-)%-Car$")
+            or model.Name:match("^(.-)%-Trailer$")
+            or model.Name
+    end
+    if parent ~= nil and parent.Parent == root and parent:IsA("Folder") then
+        return parent.Name
+    end
+    return nil
+end
+
+local function FindSeatedVehicleModel()
+    local character = Player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local node = humanoid and humanoid.SeatPart and humanoid.SeatPart.Parent
+    while node ~= nil and node ~= Workspace do
+        if node:IsA("Model") and node:FindFirstChild("DriveSeat") ~= nil then
+            return node
+        end
+        node = node.Parent
+    end
+    return nil
+end
+
+local function FindOwnedVehicleModel(root, ownerName)
+    if root == nil then
+        return nil
+    end
+    local character = Player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local seated, withSeat, anyModel = nil, nil, nil
+    local function Inspect(candidate)
+        if not candidate:IsA("Model") then
+            return
+        end
+        local seat = candidate:FindFirstChild("DriveSeat")
+        if seat ~= nil and humanoid ~= nil and seat.Occupant == humanoid then
+            seated = seated or candidate
+        end
+        if seat ~= nil then
+            withSeat = withSeat or candidate
+        else
+            anyModel = anyModel or candidate
+        end
+    end
+    local ownerFolder = FindOwnerFolder(root, ownerName)
+    if ownerFolder ~= nil then
+        for _, child in ipairs(ownerFolder:GetChildren()) do
+            Inspect(child)
+        end
+    end
+    local legacy = root:FindFirstChild(ownerName .. "-Car")
+    if legacy ~= nil then
+        Inspect(legacy)
+    end
+    local direct = root:FindFirstChild(ownerName)
+    if direct ~= nil and direct.Parent == root then
+        Inspect(direct)
+    end
+    return seated or withSeat or anyModel
+end
+
+local function FindOwnedTrailer(root, ownerName)
+    if root == nil then
+        return nil
+    end
+    local ownerFolder = FindOwnerFolder(root, ownerName)
+    if ownerFolder ~= nil then
+        for _, child in ipairs(ownerFolder:GetChildren()) do
+            if child:IsA("Model") then
+                return child
+            end
+        end
+    end
+    local legacy = root:FindFirstChild(ownerName)
+    if legacy ~= nil and legacy:IsA("Model") then
+        return legacy
+    end
+    return nil
+end
+
+local function ResolveLocalVehicle()
+    local car = FindOwnedVehicleModel(FindVehicleRoot(), Player.Name)
+    if car ~= nil then
+        return car
+    end
+    return FindSeatedVehicleModel()
 end
 
 -- One frame callback, driven by the shared Interval Watchdog when it is available. The Watchdog keeps
@@ -5054,7 +5181,8 @@ function Collision.Classify(part)
         return category
     end
 
-    local sessionVehicles = Workspace:FindFirstChild("SessionVehicles")
+    local vehicleRoot = FindVehicleRoot()
+    local trailerRoot = FindTrailerRoot()
     local node = part
     while node ~= nil and node ~= Workspace do
         local owner = Players:GetPlayerFromCharacter(node)
@@ -5064,11 +5192,14 @@ function Collision.Classify(part)
             end
             return Finish("Players")
         end
-        if sessionVehicles ~= nil and node.Parent == sessionVehicles and node:IsA("Model") then
-            if node == State.car or node.Name == Player.Name .. "-Car" then
-                return Finish(nil)
+        if node:IsA("Model") then
+            local vehicleOwner = VehicleModelOwner(node, vehicleRoot) or VehicleModelOwner(node, trailerRoot)
+            if vehicleOwner ~= nil then
+                if node == State.car or vehicleOwner == Player.Name then
+                    return Finish(nil)
+                end
+                return Finish("Vehicles")
             end
-            return Finish("Vehicles")
         end
         node = node.Parent
     end
@@ -5588,8 +5719,7 @@ function Fly.ApplyCamera()
 end
 
 function Fly.FindTrailer()
-    local trailers = Workspace:FindFirstChild("_SessionTrailers")
-    local trailer = trailers and trailers:FindFirstChild(Player.Name)
+    local trailer = FindOwnedTrailer(FindTrailerRoot(), Player.Name)
     Fly.Trailer = trailer
     Fly.TrailerOffset = nil
     if trailer ~= nil and Fly.Seat ~= nil then
@@ -6443,12 +6573,66 @@ end
 
 local BindVehicle
 
+local function ScheduleBind(delay)
+    if State.bindPending then
+        return
+    end
+    State.bindPending = true
+    task.delay(delay or 0.3, function()
+        State.bindPending = false
+        if State.window == nil then
+            return
+        end
+        local current = ResolveLocalVehicle()
+        if current == State.car then
+            return
+        end
+        BindVehicle()
+    end)
+end
+
+local function IsLocalVehicleEvent(instance)
+    local vehicleRoot = FindVehicleRoot()
+    local trailerRoot = FindTrailerRoot()
+    if vehicleRoot == nil and trailerRoot == nil then
+        return false
+    end
+    local node = instance
+    while node ~= nil and node ~= Workspace do
+        if node:IsA("Model") then
+            local owner = VehicleModelOwner(node, vehicleRoot) or VehicleModelOwner(node, trailerRoot)
+            if owner ~= nil then
+                return owner == Player.Name
+            end
+        end
+        if node:IsA("Folder") and node.Name == Player.Name then
+            return node.Parent == vehicleRoot or node.Parent == trailerRoot
+        end
+        node = node.Parent
+    end
+    return false
+end
+
+local function AttachVehicleWatchers(root)
+    for _, event in ipairs({
+        root.ChildAdded,
+        root.ChildRemoved,
+        root.DescendantAdded,
+        root.DescendantRemoving,
+    }) do
+        table.insert(State.globalConnections, event:Connect(function(child)
+            if IsLocalVehicleEvent(child) then
+                ScheduleBind(0.3)
+            end
+        end))
+    end
+end
+
 function BindVehicle()
     if State.window == nil then
         return
     end
-    local sessionVehicles = Workspace:FindFirstChild("SessionVehicles")
-    local car = sessionVehicles and sessionVehicles:FindFirstChild(Player.Name .. "-Car")
+    local car = ResolveLocalVehicle()
     local previousCar = State.car
 
     DisconnectCar()
@@ -7143,27 +7327,58 @@ CreateInterface()
 ReadPresetsFile()
 
 task.spawn(function()
-    local sessionVehicles = Workspace:WaitForChild("SessionVehicles", 30)
+    local vehicleRoot = FindVehicleRoot()
+    if vehicleRoot == nil then
+        local added = Workspace.ChildAdded:Connect(function(child)
+            if child.Name == "_SessionVehicles" or child.Name == "SessionVehicles" then
+                vehicleRoot = child
+            end
+        end)
+        local deadline = os.clock() + 30
+        while vehicleRoot == nil and os.clock() < deadline and State.window ~= nil do
+            task.wait(0.25)
+            vehicleRoot = FindVehicleRoot()
+        end
+        added:Disconnect()
+    end
     if State.window == nil then
         return
     end
-    if sessionVehicles == nil then
-        LogError("Workspace.SessionVehicles never appeared")
+    if vehicleRoot == nil then
+        LogError("Workspace._SessionVehicles / SessionVehicles never appeared")
         BindVehicle()
         return
     end
 
-    table.insert(State.globalConnections, sessionVehicles.ChildAdded:Connect(function(child)
-        if child.Name == Player.Name .. "-Car" then
-            task.delay(0.5, BindVehicle)
+    local trailerRoot = FindTrailerRoot()
+    if trailerRoot == nil then
+        local deadline = os.clock() + 2
+        while trailerRoot == nil and os.clock() < deadline and State.window ~= nil do
+            task.wait(0.1)
+            trailerRoot = FindTrailerRoot()
         end
-    end))
-    table.insert(State.globalConnections, sessionVehicles.ChildRemoved:Connect(function(child)
-        if child.Name == Player.Name .. "-Car" then
-            task.delay(0.2, BindVehicle)
+    end
+
+    AttachVehicleWatchers(vehicleRoot)
+    if trailerRoot ~= nil and trailerRoot ~= vehicleRoot then
+        AttachVehicleWatchers(trailerRoot)
+    end
+    table.insert(State.globalConnections, Workspace.ChildAdded:Connect(function(child)
+        if child.Name ~= "_SessionVehicles" and child.Name ~= "SessionVehicles"
+            and child.Name ~= "_SessionTrailers" and child.Name ~= "SessionTrailers"
+        then
+            return
+        end
+        if child.Name:find("Trailer") then
+            AttachVehicleWatchers(child)
+        elseif vehicleRoot == nil then
+            vehicleRoot = child
+            AttachVehicleWatchers(child)
+            ScheduleBind(0.2)
         end
     end))
 
+    LogInfo(string.format("Watching vehicle root '%s'", vehicleRoot:GetFullName()))
     BindVehicle()
     Notify("info", "Vehicle property editor loaded")
 end)
